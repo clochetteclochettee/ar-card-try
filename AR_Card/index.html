@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>AR Card</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: -apple-system, system-ui, sans-serif; }
+  #ar { position: absolute; inset: 0; }
+  #start {
+    position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px; color: #fff; text-align: center;
+    background: radial-gradient(circle at 50% 40%, #3a2a1c, #0d0a08);
+  }
+  #start h1 { font-weight: 600; font-size: 22px; margin: 0; letter-spacing: .02em; }
+  #start p { margin: 0; opacity: .75; font-size: 15px; max-width: 280px; line-height: 1.4; }
+  #start button {
+    margin-top: 8px; padding: 14px 34px; border: 0; border-radius: 999px; font-size: 17px; font-weight: 600;
+    background: #e6a55a; color: #1b120a; cursor: pointer;
+  }
+  #hint {
+    position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 5;
+    padding: 10px 18px; border-radius: 999px; background: rgba(0,0,0,.55); color: #fff; font-size: 14px;
+    transition: opacity .3s; pointer-events: none; white-space: nowrap;
+  }
+  #hint.hide { opacity: 0; }
+  #err { position: fixed; inset: auto 16px 16px 16px; z-index: 20; color: #fff; background: #8a2b2b;
+    padding: 12px 14px; border-radius: 10px; font-size: 14px; display: none; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+  "mindar-image-three": "https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-three.prod.js"
+} }
+</script>
+</head>
+<body>
+<div id="ar"></div>
+<div id="start">
+  <h1>Point your camera at the card</h1>
+  <p>Allow camera access, then hold the card flat in view.</p>
+  <button id="go">Start</button>
+</div>
+<div id="hint" class="hide">Looking for the card…</div>
+<div id="err"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+// ---- settings you might want to tweak ----
+const MODEL_URL  = './girl_chair.glb';
+const TARGET_URL = './card.mind';
+const MODEL_HEIGHT = 0.9;   // height of the girl+chair, as a fraction of the card's width
+const OFFSET = { x: 0, y: 0 }; // shift on the card (card width = 1; +y = towards top edge)
+// -------------------------------------------
+
+const preview = new URLSearchParams(location.search).has('preview');
+const showErr = (m) => { const e = document.getElementById('err'); e.textContent = m; e.style.display = 'block'; };
+
+function loadModel() {
+  return new Promise((res, rej) => new GLTFLoader().load(MODEL_URL, res, undefined, rej));
+}
+
+// Wraps the glTF so it stands upright on the card (card plane = XY, Z points out of the card)
+function buildRig(gltf) {
+  const model = gltf.scene;
+  model.traverse(o => { if (o.isMesh) { o.frustumCulled = false; } });
+  const box = new THREE.Box3().setFromObject(model);
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  model.position.set(-center.x, -box.min.y, -center.z);   // feet on the ground, centred
+  const upright = new THREE.Group();
+  upright.add(model);
+  upright.scale.setScalar(MODEL_HEIGHT / size.y);
+  upright.rotation.x = Math.PI / 2;                        // glTF Y-up -> out of the card
+  const holder = new THREE.Group();
+  holder.add(upright);
+  holder.position.set(OFFSET.x, OFFSET.y, 0);
+
+  const mixer = new THREE.AnimationMixer(model);
+  const clip = gltf.animations.find(a => /loop/i.test(a.name)) || gltf.animations[0];
+  if (clip) mixer.clipAction(clip).setLoop(THREE.LoopRepeat).play();
+  return { holder, mixer };
+}
+
+function addLights(scene) {
+  scene.add(new THREE.HemisphereLight(0xfff4e6, 0x6b5a4a, 2.2));
+  const key = new THREE.DirectionalLight(0xffffff, 2.0);
+  key.position.set(1, -1.5, 3);
+  scene.add(key);
+}
+
+// Soft contact shadow so she sits "on" the card
+function shadowDisc() {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const grd = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  grd.addColorStop(0, 'rgba(0,0,0,0.45)'); grd.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = grd; g.fillRect(0, 0, 128, 128);
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(0.55, 0.45),
+    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false }));
+  m.position.set(OFFSET.x, OFFSET.y + 0.04, 0.001);
+  return m;
+}
+
+async function startAR() {
+  const { MindARThree } = await import('mindar-image-three');
+  const mindar = new MindARThree({
+    container: document.getElementById('ar'),
+    imageTargetSrc: TARGET_URL,
+    uiScanning: 'no', uiLoading: 'no',
+    filterMinCF: 0.0001, filterBeta: 0.001,   // steadier tracking
+  });
+  const { renderer, scene, camera } = mindar;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  addLights(scene);
+
+  const gltf = await loadModel();
+  const { holder, mixer } = buildRig(gltf);
+  const anchor = mindar.addAnchor(0);
+  anchor.group.add(shadowDisc());
+  anchor.group.add(holder);
+
+  const hint = document.getElementById('hint');
+  hint.classList.remove('hide');
+  let appear = 0, visible = false;
+  anchor.onTargetFound = () => { visible = true; appear = 0; hint.classList.add('hide'); };
+  anchor.onTargetLost  = () => { visible = false; hint.classList.remove('hide'); };
+
+  await mindar.start();
+  const clock = new THREE.Clock();
+  renderer.setAnimationLoop(() => {
+    const dt = clock.getDelta();
+    mixer.update(dt);
+    if (visible && appear < 1) {            // little pop-in when the card is found
+      appear = Math.min(1, appear + dt * 2.5);
+      const s = 1 - Math.pow(1 - appear, 3);
+      holder.scale.setScalar(0.6 + 0.4 * s);
+    }
+    renderer.render(scene, camera);
+  });
+}
+
+// ?preview : shows the model on a virtual card without the camera (for checking on a laptop)
+async function startPreview() {
+  const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  document.getElementById('ar').appendChild(renderer.domElement);
+  const scene = new THREE.Scene(); scene.background = new THREE.Color(0x2a2522);
+  const camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.01, 50);
+  camera.position.set(0, -2.5, 1.6); camera.up.set(0, 0, 1); camera.lookAt(0, 0, 0.35);
+  addLights(scene);
+  const card = new THREE.Mesh(new THREE.PlaneGeometry(1, 1.4), new THREE.MeshStandardMaterial({ color: 0xf1e9dc }));
+  new THREE.TextureLoader().load('./card.jpg', t => { t.colorSpace = THREE.SRGBColorSpace; card.material.map = t;
+    card.scale.y = (t.image.height / t.image.width) / 1.4; card.material.color.set(0xffffff); card.material.needsUpdate = true; }, undefined, () => {});
+  scene.add(card);
+  const gltf = await loadModel();
+  const { holder, mixer } = buildRig(gltf);
+  scene.add(shadowDisc()); scene.add(holder);
+  const clock = new THREE.Clock();
+  window.__step = (t) => { mixer.update(t); renderer.render(scene, camera); };
+  if (!new URLSearchParams(location.search).has('test')) renderer.setAnimationLoop(() => { const dt = clock.getDelta(); mixer.update(dt);
+    scene.rotation.z = Math.sin(clock.elapsedTime * 0.4) * 0.5; renderer.render(scene, camera); });
+  addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+}
+
+document.getElementById('go').onclick = async () => {
+  document.getElementById('start').style.display = 'none';
+  try { await (preview ? startPreview() : startAR()); }
+  catch (e) {
+    console.error(e);
+    showErr(/Permission|NotAllowed/i.test(String(e)) ? 'Camera access was blocked. Allow the camera in your browser settings and reload.' : 'Could not start AR: ' + (e.message || e));
+  }
+};
+if (preview) document.getElementById('go').click();
+</script>
+</body>
+</html>
