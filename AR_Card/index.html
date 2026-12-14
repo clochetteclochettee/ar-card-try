@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>AR Card</title>
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: -apple-system, system-ui, sans-serif; }
-  #ar { position: absolute; inset: 0; }
+  html, body { margin: 0; height: 100%; overflow: hidden; font-family: -apple-system, system-ui, sans-serif; }
+  #ar { position: absolute; inset: 0; z-index: 0; overflow: hidden; }  /* own layer so the camera video isn't hidden */
   #start {
     position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 18px; color: #fff; text-align: center;
@@ -107,6 +107,9 @@ function shadowDisc() {
 
 async function startAR() {
   const { MindARThree } = await import('mindar-image-three');
+  // library bug: a screen resize before the camera has finished starting crashes it -> ignore early resizes
+  const origResize = MindARThree.prototype.resize;
+  MindARThree.prototype.resize = function () { if (this.controller) return origResize.call(this); };
   const mindar = new MindARThree({
     container: document.getElementById('ar'),
     imageTargetSrc: TARGET_URL,
